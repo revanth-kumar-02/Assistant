@@ -503,9 +503,12 @@ fun StatusRowSection(deviceController: DeviceController, themeColor: Color, voic
     
     val voiceStatus = when (voiceState) {
         VoiceState.IDLE -> "ONLINE"
+        VoiceState.STANDBY -> "STANDBY"
         VoiceState.LISTENING -> "ACTIVE"
         VoiceState.THINKING -> "THNK"
         VoiceState.SPEAKING -> "VOCAL"
+        VoiceState.CONVERSATION_MODE -> "CONV"
+        VoiceState.SLEEPING -> "SLEEP"
         VoiceState.ERROR -> "WARN"
     }
 
@@ -997,7 +1000,7 @@ private class HolographicParticle(
 // ==========================================
 @Composable
 fun VoiceStatusCard(voiceState: VoiceState, themeColor: Color, isFriday: Boolean) {
-    val isAnimating = voiceState == VoiceState.LISTENING || voiceState == VoiceState.SPEAKING
+    val isAnimating = voiceState == VoiceState.LISTENING || voiceState == VoiceState.SPEAKING || voiceState == VoiceState.CONVERSATION_MODE
 
     Row(
         modifier = Modifier
@@ -1012,75 +1015,101 @@ fun VoiceStatusCard(voiceState: VoiceState, themeColor: Color, isFriday: Boolean
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Little voice wave reactor icon
+            // Futuristic radar grid indicator
             Box(
                 modifier = Modifier
-                    .size(36.dp)
-                    .border(1.dp, themeColor.copy(alpha = 0.4f), CircleShape)
-                    .background(
-                        Brush.radialGradient(
-                            colors = listOf(themeColor.copy(alpha = 0.2f), Color.Transparent)
-                        )
-                    )
-                    .padding(4.dp),
+                    .size(40.dp)
+                    .border(1.dp, themeColor.copy(alpha = 0.3f), CircleShape)
+                    .padding(2.dp),
                 contentAlignment = Alignment.Center
             ) {
+                // Spinning sweep
+                val sweepAngle by rememberInfiniteTransition(label = "radar").animateFloat(
+                    initialValue = 0f,
+                    targetValue = 360f,
+                    animationSpec = infiniteRepeatable(
+                        animation = tween(2000, easing = LinearEasing),
+                        repeatMode = RepeatMode.Restart
+                    ),
+                    label = "radarSpin"
+                )
+                
                 Canvas(modifier = Modifier.fillMaxSize()) {
-                    val w = size.width
-                    val h = size.height
-                    val center = Offset(w / 2, h / 2)
-                    drawCircle(themeColor.copy(alpha = 0.15f), w / 2, center)
-                    // Draw small waveform lines
-                    for (i in 0..4) {
-                        val x = (w / 6) * (i + 1)
-                        val hVal = when(i) {
-                            0 -> h * 0.35f
-                            1 -> h * 0.65f
-                            2 -> h * 0.85f
-                            3 -> h * 0.55f
-                            else -> h * 0.35f
-                        }
-                        drawLine(themeColor, Offset(x, center.y - hVal/2), Offset(x, center.y + hVal/2), strokeWidth = 1.8f.dp.toPx())
+                    drawCircle(color = themeColor.copy(alpha = 0.05f))
+                    drawLine(
+                        color = themeColor.copy(alpha = 0.15f),
+                        start = Offset(0f, size.height/2),
+                        end = Offset(size.width, size.height/2),
+                        strokeWidth = 1f
+                    )
+                    drawLine(
+                        color = themeColor.copy(alpha = 0.15f),
+                        start = Offset(size.width/2, 0f),
+                        end = Offset(size.width/2, size.height),
+                        strokeWidth = 1f
+                    )
+                    
+                    if (isAnimating) {
+                        val r = size.width / 2
+                        val angleRad = Math.toRadians(sweepAngle.toDouble()).toFloat()
+                        val x = r + r * Math.cos(angleRad.toDouble()).toFloat()
+                        val y = r + r * Math.sin(angleRad.toDouble()).toFloat()
+                        drawLine(
+                            color = themeColor,
+                            start = Offset(size.width/2, size.height/2),
+                            end = Offset(x, y),
+                            strokeWidth = 2f
+                        )
                     }
                 }
             }
-            
-            Crossfade(
-                targetState = voiceState,
-                animationSpec = tween(400),
-                label = "StatusTextTransition"
-            ) { targetState ->
-                val stateText = when (targetState) {
-                    VoiceState.IDLE -> "READY..."
-                    VoiceState.LISTENING -> "LISTENING..."
-                    VoiceState.THINKING -> "THINKING..."
-                    VoiceState.SPEAKING -> "SPEAKING..."
-                    VoiceState.ERROR -> "RECONNECTING..."
-                }
-                
-                val stateDesc = when (targetState) {
-                    VoiceState.IDLE -> if (isFriday) "Standing by, boss." else "Ready to assist, sir."
-                    VoiceState.LISTENING -> if (isFriday) "I'm listening, boss." else "I'm listening, sir."
-                    VoiceState.THINKING -> "Analyzing neural nodes..."
-                    VoiceState.SPEAKING -> if (isFriday) "Hold on, boss." else "Hold on, sir."
-                    VoiceState.ERROR -> "Recalibrating voice module..."
-                }
-                
-                Column {
-                    Text(
-                        text = stateText,
-                        color = themeColor,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace,
-                        letterSpacing = 1.sp
-                    )
-                    Text(
-                        text = stateDesc,
-                        color = Color.White.copy(alpha = 0.8f),
-                        fontSize = 10.5.sp,
-                        fontFamily = FontFamily.Monospace
-                    )
+
+            Spacer(modifier = Modifier.width(12.dp))
+
+            Column {
+                Crossfade(
+                    targetState = voiceState,
+                    animationSpec = tween(400),
+                    label = "StatusTextTransition"
+                ) { targetState ->
+                    val stateText = when (targetState) {
+                        VoiceState.IDLE -> "READY..."
+                        VoiceState.STANDBY -> "STANDBY..."
+                        VoiceState.LISTENING -> "LISTENING..."
+                        VoiceState.THINKING -> "THINKING..."
+                        VoiceState.SPEAKING -> "SPEAKING..."
+                        VoiceState.CONVERSATION_MODE -> "ACTIVE..."
+                        VoiceState.SLEEPING -> "STANDBY..."
+                        VoiceState.ERROR -> "RECONNECTING..."
+                    }
+                    
+                    val stateDesc = when (targetState) {
+                        VoiceState.IDLE -> if (isFriday) "Standing by, boss." else "Ready to assist, sir."
+                        VoiceState.STANDBY -> if (isFriday) "Waiting for wake word, boss." else "Standing by for wake word, sir."
+                        VoiceState.LISTENING -> if (isFriday) "I'm listening, boss." else "I'm listening, sir."
+                        VoiceState.THINKING -> "Analyzing neural nodes..."
+                        VoiceState.SPEAKING -> if (isFriday) "Speaking, boss." else "Speaking, sir."
+                        VoiceState.CONVERSATION_MODE -> if (isFriday) "Conversing, boss. Ready for command." else "Conversing, sir. Command stream open."
+                        VoiceState.SLEEPING -> if (isFriday) "Sleeping, boss." else "Standby sleep mode, sir."
+                        VoiceState.ERROR -> "Recalibrating voice module..."
+                    }
+
+                    Column {
+                        Text(
+                            text = stateText,
+                            color = themeColor,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace,
+                            letterSpacing = 1.sp
+                        )
+                        Text(
+                            text = stateDesc,
+                            color = Color.White.copy(alpha = 0.8f),
+                            fontSize = 10.5.sp,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
                 }
             }
         }
@@ -1442,13 +1471,7 @@ fun VoiceControlButton(
                         if (!permissionsGranted) {
                             onTriggerPermission()
                         } else {
-                            if (voiceState == VoiceState.LISTENING) {
-                                voiceManager.stopListening()
-                            } else if (voiceState == VoiceState.SPEAKING) {
-                                voiceManager.stopSpeaking()
-                            } else {
-                                voiceManager.startListening()
-                            }
+                            voiceManager.toggleMicrophone()
                         }
                     },
                 contentAlignment = Alignment.Center

@@ -66,6 +66,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import androidx.compose.foundation.Canvas
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.EaseInOutSine
 
 class JarvisService : Service() {
 
@@ -84,6 +90,7 @@ class JarvisService : Service() {
 
     // Overlay State Variables & Custom Lifecycle Context
     private val serviceLifecycleOwner = ServiceLifecycleOwner()
+    val isRedAlertActive = mutableStateOf(false)
     private var overlayView: ComposeView? = null
     val overlayState = mutableStateOf<VoiceState>(VoiceState.IDLE)
     val overlayRms = mutableStateOf(0f)
@@ -100,6 +107,7 @@ class JarvisService : Service() {
         fun onVoiceInputRmsChanged(rms: Float)
         fun onActiveAssistantChanged(mode: JarvisAgent.AssistantMode)
         fun onChatMessagesUpdated(messages: List<JarvisAgent.ChatMessage>)
+        fun onShutdownRequested()
     }
 
     var callback: ServiceCallback? = null
@@ -131,7 +139,11 @@ class JarvisService : Service() {
             onStateChanged = { state ->
                 callback?.onVoiceStateChanged(state)
                 overlayState.value = state
-                if (state == VoiceState.LISTENING || state == VoiceState.SPEAKING || state == VoiceState.THINKING) {
+                if (state == VoiceState.LISTENING || state == VoiceState.THINKING) {
+                    overlayText.value = "" // Clear old responses on new turns
+                }
+                if (state == VoiceState.LISTENING || state == VoiceState.SPEAKING || 
+                    state == VoiceState.THINKING || state == VoiceState.CONVERSATION_MODE) {
                     showOverlay()
                 }
             },
@@ -144,6 +156,9 @@ class JarvisService : Service() {
             },
             onActiveAssistantChanged = { mode ->
                 setAssistantMode(mode)
+            },
+            onSpeakTriggered = { text ->
+                overlayText.value = text
             }
         )
 
@@ -301,12 +316,15 @@ class JarvisService : Service() {
             }
             is JarvisAgent.Action.SystemShutdown -> {
                 val sleepGreeting = if (activeAssistant == JarvisAgent.AssistantMode.FRIDAY) {
-                    "Understood, boss. Entering standby mode."
+                    "Shutting down the system, boss. See you next time."
                 } else {
-                    "Understood, sir. Entering standby mode."
+                    "Shutting down the system, sir. See you next time."
                 }
                 addChatMessage(JarvisAgent.ChatMessage("model", sleepGreeting))
-                voiceManager?.goToSleep(sleepGreeting)
+                voiceManager?.goToSleep(sleepGreeting) {
+                    callback?.onShutdownRequested()
+                    hideOverlay()
+                }
             }
             is JarvisAgent.Action.SetAlarm -> {
                 val success = deviceController.setAlarm(action.hour, action.minute)
@@ -343,6 +361,9 @@ class JarvisService : Service() {
                     addChatMessage(JarvisAgent.ChatMessage("model", "[SYSTEM]: Stealth protocol $modeStr."))
                     val spokenAck = if (action.enabled) "Stealth mode active, boss." else "Stealth mode disabled."
                     voiceManager?.speak(spokenAck)
+                    
+                    // Sync service-level red alert state
+                    isRedAlertActive.value = action.enabled
                 } else {
                     voiceManager?.speak("Stealth protocol could not be initialized, sir.")
                 }
@@ -462,7 +483,7 @@ class JarvisService : Service() {
         voiceManager?.destroy()
     }
 
-    private fun startForegroundServiceNotification() {
+    private fun getActiveNotification(): Notification {
         val channelId = "jarvis_background_service"
         val channelName = "JARVIS Background Protocol"
         
@@ -507,7 +528,7 @@ class JarvisService : Service() {
             "Core modules loaded. Ready, boss."
         }
 
-        val notification: Notification = NotificationCompat.Builder(this, channelId)
+        return NotificationCompat.Builder(this, channelId)
             .setContentTitle("$name Active")
             .setContentText(greeting)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
@@ -516,57 +537,57 @@ class JarvisService : Service() {
             .addAction(android.R.drawable.ic_btn_speak_now, "Listen", listenPendingIntent)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Dismiss", dismissPendingIntent)
             .build()
+    }
 
+    private fun startForegroundServiceNotification() {
+        val notification = getActiveNotification()
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                // Check if we have RECORD_AUDIO permission
+                val hasMicPermission = androidx.core.content.ContextCompat.checkSelfPermission(
+                    this, android.Manifest.permission.RECORD_AUDIO
+                ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+
+                if (hasMicPermission) {
+                    try {
+                        startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                        android.util.Log.d("JarvisService", "Started FGS with MICROPHONE type.")
+                    } catch (e: Exception) {
+                        android.util.Log.w("JarvisService", "Failed to start FGS with MICROPHONE type, falling back to standard FGS: ${e.message}")
+                        startForeground(1, notification)
+                    }
+                } else {
+                    android.util.Log.w("JarvisService", "Microphone permission not granted yet. Starting standard FGS.")
+                    startForeground(1, notification)
+                }
+            } else {
+                startForeground(1, notification)
+            }
+        } catch (e: Exception) {
+            android.util.Log.e("JarvisService", "Critical failure starting foreground service: ${e.message}")
+            e.printStackTrace()
+        }
+    }
+
+    fun promoteToMicrophoneFgs() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
-        } else {
-            startForeground(1, notification)
+            val hasMicPermission = androidx.core.content.ContextCompat.checkSelfPermission(
+                this, android.Manifest.permission.RECORD_AUDIO
+            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+            if (hasMicPermission) {
+                try {
+                    val notification = getActiveNotification()
+                    startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                    android.util.Log.d("JarvisService", "Successfully promoted to MICROPHONE FGS type.")
+                } catch (e: Exception) {
+                    android.util.Log.e("JarvisService", "Failed to promote FGS to MICROPHONE: ${e.message}")
+                }
+            }
         }
     }
 
     private fun updateNotificationText() {
-        val channelId = "jarvis_background_service"
-        val listenIntent = Intent(this, JarvisService::class.java).apply {
-            action = "ACTION_LISTEN"
-        }
-        val listenPendingIntent = PendingIntent.getService(
-            this, 101, listenIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        val dismissIntent = Intent(this, JarvisService::class.java).apply {
-            action = "ACTION_DISMISS"
-        }
-        val dismissPendingIntent = PendingIntent.getService(
-            this, 102, dismissIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        val contentIntent = Intent(this, MainActivity::class.java).apply {
-            setFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-        }
-        val contentPendingIntent = PendingIntent.getActivity(
-            this, 100, contentIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        val name = if (activeAssistant == JarvisAgent.AssistantMode.JARVIS) "J.A.R.V.I.S." else "F.R.I.D.A.Y."
-        val greeting = if (activeAssistant == JarvisAgent.AssistantMode.JARVIS) {
-            "Neural bridge online. Standing by, sir."
-        } else {
-            "Core modules loaded. Ready, boss."
-        }
-
-        val notification: Notification = NotificationCompat.Builder(this, channelId)
-            .setContentTitle("$name Active")
-            .setContentText(greeting)
-            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .setContentIntent(contentPendingIntent)
-            .setOngoing(true)
-            .addAction(android.R.drawable.ic_btn_speak_now, "Listen", listenPendingIntent)
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Dismiss", dismissPendingIntent)
-            .build()
-
+        val notification = getActiveNotification()
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         manager.notify(1, notification)
     }
@@ -598,20 +619,26 @@ class JarvisService : Service() {
                 }
             }
 
+            val density = resources.displayMetrics.density
+            val heightPx = (420 * density).toInt() // 420dp height is perfect for a gorgeous bottom overlay panel
+
             val params = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.MATCH_PARENT,
-                WindowManager.LayoutParams.MATCH_PARENT,
+                heightPx,
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
                 } else {
                     @Suppress("DEPRECATION")
                     WindowManager.LayoutParams.TYPE_PHONE
                 },
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                 PixelFormat.TRANSLUCENT
-            )
+            ).apply {
+                gravity = android.view.Gravity.BOTTOM
+            }
 
             try {
                 wm.addView(composeView, params)
@@ -640,8 +667,13 @@ class JarvisService : Service() {
 
     @Composable
     fun AmbientOverlayContent(onDismiss: () -> Unit) {
-        val themeColor = if (activeAssistant == JarvisAgent.AssistantMode.FRIDAY) Color(0xFFFF8F00) else Color(0xFF00E5FF)
-        val secColor = if (activeAssistant == JarvisAgent.AssistantMode.FRIDAY) Color(0xFF8E2DE2) else Color(0xFF0052D4)
+        val themeColor = if (isRedAlertActive.value) {
+            Color(0xFFFF1744)
+        } else if (activeAssistant == JarvisAgent.AssistantMode.FRIDAY) {
+            Color(0xFFFF8F00)
+        } else {
+            Color(0xFF00E5FF)
+        }
         
         var isVisible by remember { mutableStateOf(false) }
         LaunchedEffect(Unit) {
@@ -650,7 +682,8 @@ class JarvisService : Service() {
 
         val state = overlayState.value
         LaunchedEffect(state) {
-            if (state == VoiceState.IDLE) {
+            if (state == VoiceState.IDLE || state == VoiceState.STANDBY || 
+                state == VoiceState.SLEEPING || state == VoiceState.ERROR) {
                 delay(4000) // Dismiss after 4s of idle silence
                 isVisible = false
                 delay(400) // wait for exit animation
@@ -658,13 +691,96 @@ class JarvisService : Service() {
             }
         }
 
-        val brush = remember(activeAssistant) {
-            val colors = if (activeAssistant == JarvisAgent.AssistantMode.FRIDAY) {
-                listOf(Color(0xFFFF8F00).copy(alpha = 0.2f), Color(0xFF8E2DE2).copy(alpha = 0.2f))
-            } else {
-                listOf(Color(0xFF00E5FF).copy(alpha = 0.2f), Color(0xFF0052D4).copy(alpha = 0.2f))
-            }
-            Brush.linearGradient(colors)
+        // --- Continuous Animated Mesh Gradient Engine ---
+        val infiniteTransition = rememberInfiniteTransition(label = "mesh_gradient")
+        
+        val orb1X by infiniteTransition.animateFloat(
+            initialValue = 0.2f,
+            targetValue = 0.8f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(7000, easing = EaseInOutSine),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "orb1X"
+        )
+        val orb1Y by infiniteTransition.animateFloat(
+            initialValue = 0.8f,
+            targetValue = 0.3f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(8000, easing = EaseInOutSine),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "orb1Y"
+        )
+
+        val orb2X by infiniteTransition.animateFloat(
+            initialValue = 0.7f,
+            targetValue = 0.1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(9000, easing = EaseInOutSine),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "orb2X"
+        )
+        val orb2Y by infiniteTransition.animateFloat(
+            initialValue = 0.2f,
+            targetValue = 0.9f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(7500, easing = EaseInOutSine),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "orb2Y"
+        )
+
+        val orb3X by infiniteTransition.animateFloat(
+            initialValue = 0.4f,
+            targetValue = 0.9f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(11000, easing = EaseInOutSine),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "orb3X"
+        )
+        val orb3Y by infiniteTransition.animateFloat(
+            initialValue = 0.9f,
+            targetValue = 0.4f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(10000, easing = EaseInOutSine),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "orb3Y"
+        )
+
+        val baseBgColor = if (isRedAlertActive.value) {
+            Color(0xFF0D0304).copy(alpha = 0.9f)
+        } else if (activeAssistant == JarvisAgent.AssistantMode.FRIDAY) {
+            Color(0xFF0A0512).copy(alpha = 0.88f)
+        } else {
+            Color(0xFF040614).copy(alpha = 0.88f)
+        }
+
+        val orb1Color = if (isRedAlertActive.value) {
+            Color(0xFFFF1744).copy(alpha = 0.45f)
+        } else if (activeAssistant == JarvisAgent.AssistantMode.FRIDAY) {
+            Color(0xFFFF8F00).copy(alpha = 0.35f)
+        } else {
+            Color(0xFF00E5FF).copy(alpha = 0.35f)
+        }
+
+        val orb2Color = if (isRedAlertActive.value) {
+            Color(0xFFD50000).copy(alpha = 0.4f)
+        } else if (activeAssistant == JarvisAgent.AssistantMode.FRIDAY) {
+            Color(0xFFFF3D00).copy(alpha = 0.4f)
+        } else {
+            Color(0xFF0052D4).copy(alpha = 0.4f)
+        }
+
+        val orb3Color = if (isRedAlertActive.value) {
+            Color(0xFFFFD700).copy(alpha = 0.2f)
+        } else if (activeAssistant == JarvisAgent.AssistantMode.FRIDAY) {
+            Color(0xFF8E2DE2).copy(alpha = 0.25f)
+        } else {
+            Color(0xFF7F00FF).copy(alpha = 0.25f)
         }
 
         androidx.compose.animation.AnimatedVisibility(
@@ -675,36 +791,89 @@ class JarvisService : Service() {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color(0xFF070B19).copy(alpha = 0.88f))
             ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(brush)
-                )
-
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(bottom = 80.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    HolographicGlobe(
-                        state = state,
-                        rmsDb = overlayRms.value,
-                        isFriday = (activeAssistant == JarvisAgent.AssistantMode.FRIDAY),
-                        redAlertMode = false,
-                        scaleFactor = 1.0f
+                // Morphing liquid mesh gradient canvas
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val w = size.width
+                    val h = size.height
+                    
+                    drawRect(color = baseBgColor)
+                    
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(orb1Color, Color.Transparent),
+                            center = androidx.compose.ui.geometry.Offset(orb1X * w, orb1Y * h),
+                            radius = w * 0.7f
+                        ),
+                        center = androidx.compose.ui.geometry.Offset(orb1X * w, orb1Y * h),
+                        radius = w * 0.7f
+                    )
+                    
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(orb2Color, Color.Transparent),
+                            center = androidx.compose.ui.geometry.Offset(orb2X * w, orb2Y * h),
+                            radius = w * 0.8f
+                        ),
+                        center = androidx.compose.ui.geometry.Offset(orb2X * w, orb2Y * h),
+                        radius = w * 0.8f
+                    )
+                    
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(orb3Color, Color.Transparent),
+                            center = androidx.compose.ui.geometry.Offset(orb3X * w, orb3Y * h),
+                            radius = w * 0.6f
+                        ),
+                        center = androidx.compose.ui.geometry.Offset(orb3X * w, orb3Y * h),
+                        radius = w * 0.6f
                     )
                 }
 
+                // Main vertical layout
                 Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .align(Alignment.BottomCenter)
-                        .padding(horizontal = 24.dp, vertical = 64.dp),
+                    modifier = Modifier.fillMaxSize(),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
+                    // Glowing top divider line
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(2.dp)
+                            .background(
+                                brush = Brush.horizontalGradient(
+                                    listOf(
+                                        themeColor.copy(alpha = 0f),
+                                        themeColor.copy(alpha = 0.6f),
+                                        themeColor.copy(alpha = 1.0f),
+                                        themeColor.copy(alpha = 0.6f),
+                                        themeColor.copy(alpha = 0f)
+                                    )
+                                )
+                            )
+                    )
+                    
+                    Spacer(modifier = Modifier.height(16.dp))
+                    
+                    // Holographic AI Core
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(180.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        HolographicGlobe(
+                            state = state,
+                            rmsDb = overlayRms.value,
+                            isFriday = (activeAssistant == JarvisAgent.AssistantMode.FRIDAY),
+                            redAlertMode = isRedAlertActive.value,
+                            scaleFactor = 0.85f
+                        )
+                    }
+                    
+                    Spacer(modifier = Modifier.height(12.dp))
+                    
+                    // State Text
                     val statusText = when (state) {
                         VoiceState.LISTENING -> "Listening..."
                         VoiceState.THINKING -> "Analyzing Request..."
@@ -716,37 +885,45 @@ class JarvisService : Service() {
                     Text(
                         text = statusText.uppercase(),
                         color = themeColor,
-                        fontSize = 12.sp,
+                        fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
                         fontFamily = FontFamily.Monospace,
                         letterSpacing = 2.sp,
-                        modifier = Modifier.padding(bottom = 12.dp)
+                        modifier = Modifier.padding(bottom = 8.dp)
                     )
 
-                    AnimatedContent(
-                        targetState = overlayText.value,
-                        transitionSpec = {
-                            fadeIn(animationSpec = tween(220)) togetherWith fadeOut(animationSpec = tween(180))
-                        },
-                        label = "SpokenTextTransition"
-                    ) { spokenResponse ->
-                        if (spokenResponse.isNotEmpty()) {
-                            Text(
-                                text = spokenResponse,
-                                color = Color.White,
-                                fontSize = 18.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                fontFamily = FontFamily.Monospace,
-                                textAlign = TextAlign.Center,
-                                lineHeight = 26.sp,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 16.dp)
-                            )
+                    // Spoken live response text container
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                            .padding(start = 24.dp, end = 24.dp, bottom = 16.dp),
+                        contentAlignment = Alignment.TopCenter
+                    ) {
+                        AnimatedContent(
+                            targetState = overlayText.value,
+                            transitionSpec = {
+                                fadeIn(animationSpec = tween(220)) togetherWith fadeOut(animationSpec = tween(180))
+                            },
+                            label = "SpokenTextTransition"
+                        ) { spokenResponse ->
+                            if (spokenResponse.isNotEmpty()) {
+                                Text(
+                                    text = spokenResponse,
+                                    color = Color.White,
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontFamily = FontFamily.Monospace,
+                                    textAlign = TextAlign.Center,
+                                    lineHeight = 22.sp,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
                         }
                     }
                 }
 
+                // Instantly close overlay button
                 IconButton(
                     onClick = {
                         serviceScope.launch {
@@ -757,14 +934,15 @@ class JarvisService : Service() {
                     },
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .padding(top = 40.dp, end = 24.dp)
-                        .size(44.dp)
+                        .padding(top = 12.dp, end = 16.dp)
+                        .size(32.dp)
                         .border(1.dp, themeColor.copy(alpha = 0.3f), CircleShape)
                 ) {
                     Icon(
                         imageVector = Icons.Default.Close,
                         contentDescription = "Dismiss Overlay",
-                        tint = themeColor
+                        tint = themeColor,
+                        modifier = Modifier.size(16.dp)
                     )
                 }
             }

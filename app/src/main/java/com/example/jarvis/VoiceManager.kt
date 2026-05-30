@@ -31,6 +31,7 @@ class VoiceManager(
 
     private var currentVoiceState: VoiceState = VoiceState.IDLE
     private var isSpeaking = false
+    private var isRecognizerListening = false
 
     private var speechRecognizer: SpeechRecognizer? = null
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -49,8 +50,15 @@ class VoiceManager(
     private val fridayVoiceProvider = FridayVoiceProvider(context)
 
     private val restartRunnable = Runnable {
-        if (isListeningLoopRunning && !isSpeaking) {
-            startListening()
+        if (isListeningLoopRunning && currentVoiceState != VoiceState.SLEEPING && currentVoiceState != VoiceState.SPEAKING && currentVoiceState != VoiceState.THINKING) {
+            startListeningInternal()
+        }
+    }
+
+    private val conversationTimeoutRunnable = Runnable {
+        mainHandler.post {
+            android.util.Log.d("VoiceStateMachine", "15-second conversation silence elapsed. Returning to STANDBY.")
+            transitionTo(VoiceState.STANDBY)
         }
     }
 
@@ -72,77 +80,139 @@ class VoiceManager(
         activeAssistantMode = mode
     }
 
-    private fun changeState(state: VoiceState) {
-        currentVoiceState = state
-        onStateChanged(state)
+    fun transitionTo(newState: VoiceState) {
+        val oldState = currentVoiceState
+        if (oldState == newState) return
+        
+        android.util.Log.d("VoiceStateMachine", "Transition: $oldState -> $newState")
+        currentVoiceState = newState
+        onStateChanged(newState)
+        
+        // Sync legacy currentListeningMode for backwards compatibility with service checks
+        currentListeningMode = if (newState == VoiceState.LISTENING || newState == VoiceState.CONVERSATION_MODE) {
+            ListeningMode.ACTIVE
+        } else {
+            ListeningMode.STANDBY
+        }
+
+        // Cancel conversation timeout if we leave conversation mode
+        if (oldState == VoiceState.CONVERSATION_MODE) {
+            mainHandler.removeCallbacks(conversationTimeoutRunnable)
+        }
+
+        when (newState) {
+            VoiceState.IDLE, VoiceState.THINKING, VoiceState.SPEAKING, VoiceState.ERROR -> {
+                stopListeningInternal()
+            }
+            VoiceState.SLEEPING -> {
+                stopListeningInternal()
+                mainHandler.removeCallbacks(restartRunnable)
+            }
+            VoiceState.STANDBY -> {
+                startListeningInternal()
+            }
+            VoiceState.LISTENING -> {
+                startListeningInternal()
+            }
+            VoiceState.CONVERSATION_MODE -> {
+                startListeningInternal()
+                resetConversationTimeoutTimer()
+            }
+        }
+    }
+
+    private fun resetConversationTimeoutTimer() {
+        mainHandler.removeCallbacks(conversationTimeoutRunnable)
+        mainHandler.postDelayed(conversationTimeoutRunnable, 15000)
+    }
+
+    fun toggleMicrophone() {
+        mainHandler.post {
+            android.util.Log.d("VoiceStateMachine", "toggleMicrophone pressed in state $currentVoiceState")
+            when (currentVoiceState) {
+                VoiceState.LISTENING, VoiceState.CONVERSATION_MODE -> {
+                    transitionTo(VoiceState.STANDBY)
+                }
+                VoiceState.SPEAKING -> {
+                    stopSpeaking()
+                    transitionTo(VoiceState.STANDBY)
+                }
+                VoiceState.SLEEPING -> {
+                    wakeUp(if (activeAssistantMode == JarvisAgent.AssistantMode.FRIDAY) "Ready, boss." else "At your service, sir.")
+                }
+                else -> {
+                    transitionTo(VoiceState.LISTENING)
+                }
+            }
+        }
     }
 
     private fun initializeSpeechRecognizer() {
         if (SpeechRecognizer.isRecognitionAvailable(context)) {
+            // Guarantee only one instance ever exists
+            try {
+                speechRecognizer?.destroy()
+            } catch (e: Exception) {}
+            
             speechRecognizer = SpeechRecognizer.createSpeechRecognizer(context).apply {
                 setRecognitionListener(object : RecognitionListener {
                     override fun onReadyForSpeech(params: Bundle?) {
-                        if (currentListeningMode == ListeningMode.ACTIVE) {
-                            changeState(VoiceState.LISTENING)
+                        isRecognizerListening = true
+                    }
+
+                    override fun onBeginningOfSpeech() {
+                        isRecognizerListening = true
+                        // Reset timeout if user starts talking
+                        if (currentVoiceState == VoiceState.CONVERSATION_MODE) {
+                            mainHandler.removeCallbacks(conversationTimeoutRunnable)
                         }
                     }
 
-                    override fun onBeginningOfSpeech() {}
-
                     override fun onRmsChanged(rmsdB: Float) {
-                        if (currentListeningMode == ListeningMode.ACTIVE) {
+                        if (currentVoiceState == VoiceState.LISTENING || currentVoiceState == VoiceState.CONVERSATION_MODE || currentVoiceState == VoiceState.STANDBY) {
                             onVoiceInputRmsChanged(rmsdB)
                         }
                     }
 
                     override fun onBufferReceived(buffer: ByteArray?) {}
 
-                    override fun onEndOfSpeech() {}
+                    override fun onEndOfSpeech() {
+                        isRecognizerListening = false
+                    }
 
                     override fun onError(error: Int) {
-                        android.util.Log.d("VOICE", "SpeechRecognizer error in mode $currentListeningMode, state $assistantState: $error")
+                        isRecognizerListening = false
+                        android.util.Log.d("VoiceStateMachine", "SpeechRecognizer error in state $currentVoiceState: $error")
                         
-                        // Automatically recover on errors or timeouts to keep listening loops active
-                        if (currentListeningMode == ListeningMode.STANDBY) {
+                        if (currentVoiceState == VoiceState.STANDBY || currentVoiceState == VoiceState.CONVERSATION_MODE) {
                             restartListeningQuietly()
-                        } else {
-                            // Active command mode timed out or failed -> drop back to standby
+                        } else if (currentVoiceState == VoiceState.LISTENING) {
+                            // If a manual command timed out, drop back to standby
                             mainHandler.post {
-                                changeState(VoiceState.IDLE)
-                                currentListeningMode = ListeningMode.STANDBY
-                                restartListeningQuietly()
+                                transitionTo(VoiceState.STANDBY)
                             }
                         }
                     }
 
                     override fun onResults(results: Bundle?) {
+                        isRecognizerListening = false
                         val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                         val text = matches?.firstOrNull()
                         
-                        android.util.Log.d("VOICE", "Speech results in mode $currentListeningMode, state $assistantState: '$text'")
+                        android.util.Log.d("VoiceStateMachine", "Speech results in state $currentVoiceState: '$text'")
                         
-                        if (currentListeningMode == ListeningMode.STANDBY) {
+                        if (currentVoiceState == VoiceState.STANDBY || currentVoiceState == VoiceState.SLEEPING) {
                             if (!text.isNullOrEmpty()) {
                                 handleStandbyResult(text)
                             } else {
                                 restartListeningQuietly()
                             }
-                        } else {
-                            // Active command mode results
-                            if (assistantState == AssistantState.SLEEPING) {
-                                // Double safety constraint: if somehow here while sleeping, return to standby
-                                currentListeningMode = ListeningMode.STANDBY
-                                restartListeningQuietly()
-                                return
-                            }
-
+                        } else if (currentVoiceState == VoiceState.LISTENING || currentVoiceState == VoiceState.CONVERSATION_MODE) {
                             if (!text.isNullOrEmpty()) {
-                                changeState(VoiceState.THINKING)
+                                transitionTo(VoiceState.THINKING)
                                 onTranscriptionReceived(text)
                             } else {
-                                changeState(VoiceState.IDLE)
-                                currentListeningMode = ListeningMode.STANDBY
-                                restartListeningQuietly()
+                                transitionTo(VoiceState.STANDBY)
                             }
                         }
                     }
@@ -153,23 +223,20 @@ class VoiceManager(
                 })
             }
         } else {
-            changeState(VoiceState.ERROR)
+            transitionTo(VoiceState.ERROR)
         }
     }
 
     private fun handleStandbyResult(text: String) {
         val lower = text.lowercase().trim()
-        
         val isJarvis = lower.contains("jarvis")
         val isFriday = lower.contains("friday")
         
-        if (assistantState == AssistantState.SLEEPING) {
-            // Under SLEEPING state, we strictly filter for allowed wake-words only and ignore everything else
+        if (currentVoiceState == VoiceState.SLEEPING || assistantState == AssistantState.SLEEPING) {
             val allowedWakeWords = listOf("jarvis", "hey jarvis", "friday", "hey friday", "wake up jarvis", "wake up friday")
             val containsWakeWord = allowedWakeWords.any { lower.contains(it) }
             
             if (containsWakeWord) {
-                // Wake up from sleep!
                 assistantState = AssistantState.ACTIVE
                 if (isFriday) {
                     setAssistantMode(JarvisAgent.AssistantMode.FRIDAY)
@@ -181,29 +248,23 @@ class VoiceManager(
                     wakeUp("At your service, sir.")
                 }
             } else {
-                // Ignore any other command and quietly restart wake word standby listening
                 restartListeningQuietly()
             }
         } else {
-            // ACTIVE State: standard wake word and single turn parsing
+            // STANDBY State: standard wake word and single turn parsing
             if (isJarvis) {
                 setAssistantMode(JarvisAgent.AssistantMode.JARVIS)
                 onActiveAssistantChanged(JarvisAgent.AssistantMode.JARVIS)
-                
-                // Extract query suffix if they spoke wake word + command together
                 val index = lower.indexOf("jarvis")
                 val rawCommand = text.substring(index + 6).trim().trimStart(',', '.', ' ', '?').trim()
                 processWakeWordTrigger(rawCommand, "At your service, sir. Standing by.")
             } else if (isFriday) {
                 setAssistantMode(JarvisAgent.AssistantMode.FRIDAY)
                 onActiveAssistantChanged(JarvisAgent.AssistantMode.FRIDAY)
-                
-                // Extract query suffix if they spoke wake word + command together
                 val index = lower.indexOf("friday")
                 val rawCommand = text.substring(index + 6).trim().trimStart(',', '.', ' ', '?').trim()
                 processWakeWordTrigger(rawCommand, "Ready, boss. What's the play?")
             } else {
-                // Ignore speech not matching wake words, silently loop
                 restartListeningQuietly()
             }
         }
@@ -211,30 +272,23 @@ class VoiceManager(
 
     private fun processWakeWordTrigger(command: String, greetingText: String) {
         if (command.isNotBlank()) {
-            android.util.Log.d("VOICE", "Single-Turn command detected after wake word: '$command'")
-            currentListeningMode = ListeningMode.STANDBY
-            changeState(VoiceState.THINKING)
+            android.util.Log.d("VoiceStateMachine", "Single-Turn command detected after wake word: '$command'")
+            transitionTo(VoiceState.THINKING)
             onTranscriptionReceived(command)
         } else {
-            android.util.Log.d("VOICE", "Wake word only detected, playing greeting and opening command mic.")
+            android.util.Log.d("VoiceStateMachine", "Wake word only detected, playing greeting and entering CONVERSATION_MODE.")
             speak(greetingText) {
-                // Post speech: open command microphone in ACTIVE mode
-                currentListeningMode = ListeningMode.ACTIVE
-                startListening()
+                transitionTo(VoiceState.CONVERSATION_MODE)
             }
         }
     }
 
-    fun goToSleep(greetingText: String) {
+    fun goToSleep(greetingText: String, onSleepReady: (() -> Unit)? = null) {
         mainHandler.post {
             assistantState = AssistantState.SLEEPING
-            currentListeningMode = ListeningMode.STANDBY
             speak(greetingText) {
-                // After speaking sleep greeting, return strictly to standby wake-word listening
-                if (isListeningLoopRunning) {
-                    currentListeningMode = ListeningMode.STANDBY
-                    startListening()
-                }
+                transitionTo(VoiceState.SLEEPING)
+                onSleepReady?.invoke()
             }
         }
     }
@@ -242,17 +296,18 @@ class VoiceManager(
     fun wakeUp(greetingText: String) {
         mainHandler.post {
             assistantState = AssistantState.ACTIVE
-            currentListeningMode = ListeningMode.ACTIVE
             speak(greetingText) {
-                // Open active microphone for command
-                currentListeningMode = ListeningMode.ACTIVE
-                startListening()
+                transitionTo(VoiceState.CONVERSATION_MODE)
             }
         }
     }
 
-    fun startListening() {
-        if (isSpeaking || currentVoiceState == VoiceState.SPEAKING) return
+    private fun startListeningInternal() {
+        if (currentVoiceState == VoiceState.SPEAKING || currentVoiceState == VoiceState.THINKING) return
+        if (isRecognizerListening) {
+            android.util.Log.d("VoiceStateMachine", "Recognizer is already active, skipping startListening call.")
+            return
+        }
         mainHandler.post {
             try {
                 if (speechRecognizer == null) {
@@ -263,72 +318,83 @@ class VoiceManager(
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toString())
                     putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
                 }
-                
-                if (currentListeningMode == ListeningMode.ACTIVE && assistantState == AssistantState.ACTIVE) {
-                    changeState(VoiceState.LISTENING)
-                } else {
-                    changeState(VoiceState.IDLE)
+                if (context is JarvisService) {
+                    context.promoteToMicrophoneFgs()
                 }
+                isRecognizerListening = true
                 speechRecognizer?.startListening(intent)
             } catch (e: Exception) {
-                android.util.Log.e("VOICE", "Error starting listening: ${e.message}")
-                if (currentListeningMode == ListeningMode.ACTIVE) {
-                    changeState(VoiceState.ERROR)
-                }
+                isRecognizerListening = false
+                android.util.Log.e("VoiceStateMachine", "Error starting listening: ${e.message}")
+                transitionTo(VoiceState.ERROR)
                 restartListeningQuietly()
             }
         }
     }
 
-    fun stopListening() {
+    private fun stopListeningInternal() {
         mainHandler.post {
             try {
                 speechRecognizer?.stopListening()
-            } catch (e: Exception) {
-                // Ignore
-            }
+            } catch (e: Exception) {}
+            isRecognizerListening = false
         }
+    }
+
+    fun startListening() {
+        // Expose public API for manual triggers, mapping directly to states
+        if (assistantState == AssistantState.SLEEPING) return
+        transitionTo(VoiceState.LISTENING)
+    }
+
+    fun stopListening() {
+        // Expose public API for manual stop, mapping to standby
+        transitionTo(VoiceState.STANDBY)
     }
 
     fun startListeningLoop() {
         isListeningLoopRunning = true
-        currentListeningMode = ListeningMode.STANDBY
-        startListening()
+        assistantState = AssistantState.ACTIVE
+        transitionTo(VoiceState.STANDBY)
     }
 
     fun stopListeningLoop() {
         isListeningLoopRunning = false
-        stopListening()
+        transitionTo(VoiceState.IDLE)
     }
 
     fun startActiveListening() {
-        if (assistantState == AssistantState.SLEEPING) return // Prevent manual override while sleeping
-        currentListeningMode = ListeningMode.ACTIVE
-        startListening()
+        if (assistantState == AssistantState.SLEEPING) return
+        transitionTo(VoiceState.LISTENING)
     }
 
     private fun restartListeningQuietly() {
-        if (!isListeningLoopRunning || isSpeaking) return
+        if (!isListeningLoopRunning) return
+        if (currentVoiceState == VoiceState.SLEEPING || currentVoiceState == VoiceState.SPEAKING || currentVoiceState == VoiceState.THINKING) {
+            android.util.Log.d("VoiceStateMachine", "Skipping background restart: state is $currentVoiceState")
+            return
+        }
         mainHandler.removeCallbacks(restartRunnable)
-        mainHandler.postDelayed(restartRunnable, 300)
+        mainHandler.postDelayed(restartRunnable, 500) // 500ms safety back-off delay
     }
 
     fun speak(text: String, onSpeakDone: (() -> Unit)? = null) {
         onSpeakTriggered(text)
-        stopListening()
+        transitionTo(VoiceState.SPEAKING)
         mainHandler.post {
             isSpeaking = true
-            changeState(VoiceState.SPEAKING)
             getActiveProvider().speak(text) {
                 mainHandler.post {
                     isSpeaking = false
-                    changeState(VoiceState.IDLE)
-                    onSpeakDone?.invoke()
-                    
-                    // Resume standby listening loop automatically if enabled
-                    if (isListeningLoopRunning) {
-                        currentListeningMode = ListeningMode.STANDBY
-                        startListening()
+                    if (onSpeakDone != null) {
+                        onSpeakDone()
+                    } else {
+                        // Fallback state mapping:
+                        if (assistantState == AssistantState.SLEEPING) {
+                            transitionTo(VoiceState.SLEEPING)
+                        } else {
+                            transitionTo(VoiceState.CONVERSATION_MODE)
+                        }
                     }
                 }
             }
@@ -339,22 +405,20 @@ class VoiceManager(
         mainHandler.post {
             getActiveProvider().stopSpeaking()
             isSpeaking = false
-            changeState(VoiceState.IDLE)
-            if (isListeningLoopRunning) {
-                currentListeningMode = ListeningMode.STANDBY
-                startListening()
-            }
+            transitionTo(VoiceState.STANDBY)
         }
     }
 
     fun destroy() {
         isListeningLoopRunning = false
         mainHandler.removeCallbacks(restartRunnable)
+        mainHandler.removeCallbacks(conversationTimeoutRunnable)
         mainHandler.post {
             try {
                 speechRecognizer?.destroy()
             } catch (e: Exception) {}
             speechRecognizer = null
+            isRecognizerListening = false
         }
         jarvisVoiceProvider.shutdown()
         fridayVoiceProvider.shutdown()

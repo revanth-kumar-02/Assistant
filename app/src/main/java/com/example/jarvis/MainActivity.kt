@@ -20,10 +20,15 @@ import com.example.jarvis.theme.JarvisTheme
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+import android.provider.Settings
+import android.net.Uri
+import android.app.AlertDialog
+
 class MainActivity : ComponentActivity() {
 
     private var jarvisService: JarvisService? = null
     private var isBound = false
+    private var isDialogShowing = false
 
     // Visual states synced in real-time from the started foreground service
     private val voiceState = mutableStateOf<VoiceState>(VoiceState.IDLE)
@@ -46,6 +51,9 @@ class MainActivity : ComponentActivity() {
             activeAssistant.value = s.activeAssistant
             chatMessages.clear()
             chatMessages.addAll(s.chatMessages)
+
+            // Attempt to promote service to microphone FGS type once bound (we are in foreground!)
+            s.promoteToMicrophoneFgs()
 
             // Register visual state observer
             s.callback = object : JarvisService.ServiceCallback {
@@ -71,6 +79,12 @@ class MainActivity : ComponentActivity() {
                     runOnUiThread {
                         chatMessages.clear()
                         chatMessages.addAll(messages)
+                    }
+                }
+
+                override fun onShutdownRequested() {
+                    runOnUiThread {
+                        finish()
                     }
                 }
             }
@@ -146,6 +160,44 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     )
+                }
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        checkOverlayPermission()
+        jarvisService?.promoteToMicrophoneFgs()
+    }
+
+    private fun checkOverlayPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            if (!Settings.canDrawOverlays(this)) {
+                if (!isDialogShowing) {
+                    isDialogShowing = true
+                    android.app.AlertDialog.Builder(this)
+                        .setTitle("System Overlay Permission Required")
+                        .setMessage("J.A.R.V.I.S. & F.R.I.D.A.Y. require 'Display over other apps' authorization to show the ambient assistant overlay hands-free above all other apps. Please authorize this in settings.")
+                        .setPositiveButton("Authorize") { _, _ ->
+                            isDialogShowing = false
+                            try {
+                                val intent = Intent(
+                                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                    Uri.parse("package:$packageName")
+                                )
+                                startActivity(intent)
+                            } catch (e: Exception) {
+                                val intent = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION)
+                                startActivity(intent)
+                            }
+                        }
+                        .setNegativeButton("Later") { dialog, _ ->
+                            isDialogShowing = false
+                            dialog.dismiss()
+                        }
+                        .setCancelable(false)
+                        .show()
                 }
             }
         }
